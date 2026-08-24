@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+<rect width="192" height="192" rx="40" fill="#12211D"/>
+<rect x="26" y="30" width="140" height="132" rx="10" fill="#F6F3EC"/>
+<line x1="26" y1="60" x2="166" y2="60" stroke="#E4DCC8" stroke-width="4"/>
+<line x1="26" y1="90" x2="166" y2="90" stroke="#E4DCC8" stroke-width="4"/>
+<line x1="26" y1="120" x2="166" y2="120" stroke="#E4DCC8" stroke-width="4"/>
+<circle cx="96" cy="96" r="34" fill="#C79A46"/>
+<text x="96" y="107" font-size="34" font-weight="700" text-anchor="middle" fill="#12211D" font-family="Arial">৳</text>
+</svg>
