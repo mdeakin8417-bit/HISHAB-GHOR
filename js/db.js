@@ -5,7 +5,7 @@
    about object stores, indices and transactions.
    ============================================================ */
 const DB_NAME = "hishabghor_db";
-const DB_VERSION = 5;
+const DB_VERSION = 7;
 
 const STORES = {
   workspaces: "id",
@@ -29,6 +29,9 @@ const STORES = {
   tags: "id",             // free-form tags, assignable to transactions
   notes: "id",            // standalone notes, optionally linked to a transaction
   savings_goals: "id",     // savings goal tracking (#34)
+  hostel_fees: "id",        // hostel resident monthly seat/food fee collection records
+  recurring_transactions: "id",  // recurring transaction templates (#38)
+  transaction_templates: "id",    // one-tap transaction templates (#92)
 };
 
 let _dbPromise = null;
@@ -132,6 +135,9 @@ const Repo = {
   tags: Generic("tags"),
   notes: Generic("notes"),
   savings_goals: Generic("savings_goals"),
+  hostel_fees: Generic("hostel_fees"),
+  recurring_transactions: Generic("recurring_transactions"),
+  transaction_templates: Generic("transaction_templates"),
   members: Generic("members"),
   inventory: Generic("inventory"),
   sales: Generic("sales"),

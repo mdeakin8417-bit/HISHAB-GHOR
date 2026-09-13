@@ -25,7 +25,14 @@ const App = {
     debts: [],
     bills: [],
     savingsGoals: [],
-    settings: { id: "app", theme: "system", hide_balance: false, pin_hash: null, auto_lock: "never", failed_attempts: 0, lockout_until: 0 },
+    hostelFees: [],
+    recurringTx: [],
+    templates: [],
+    auditLogs: [],
+    auditSearch: "",
+    auditActionFilter: "",
+    globalSearchQuery: "",
+    settings: { id: "app", theme: "system", hide_balance: false, pin_hash: null, auto_lock: "never", failed_attempts: 0, lockout_until: 0, biometric_enabled: false, biometric_credential_id: null, lock_method: "none", password_hash: null, pattern_hash: null },
     profile: { id: "profile", picture: "", full_name: "", phone: "", email: "", address: "", occupation: "", currency: "BDT", language: "bn", date_format: "DD/MM/YYYY" },
     route: "dashboard",
     txFilter: "all", // all | income | expense | transfer
@@ -43,7 +50,7 @@ const App = {
     await this.loadSettings();
     this.applyTheme();
     await this.loadWorkspaces();
-    if (this.state.settings.pin_hash) {
+    if (this.state.settings.lock_method && this.state.settings.lock_method !== "none") {
       this.state.locked = true;
       this.renderLock();
     } else {
@@ -62,7 +69,7 @@ const App = {
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         this._hiddenAt = Date.now();
-      } else if (this._hiddenAt && this.state.settings.pin_hash && !this.state.locked) {
+      } else if (this._hiddenAt && this.state.settings.lock_method && this.state.settings.lock_method !== "none" && !this.state.locked) {
         const key = this.state.settings.auto_lock || "never";
         const thresholdSec = this.AUTO_LOCK_SECONDS[key];
         if (thresholdSec !== null && thresholdSec !== undefined) {
@@ -83,6 +90,12 @@ const App = {
     // failed-attempt fields existed — still get sane defaults for the new fields (#4, #3).
     if (found) this.state.settings = { ...this.state.settings, ...found };
     else await Repo.settings.put(this.state.settings);
+    // Backward-compat migration: users who set a PIN before lock_method existed had only
+    // pin_hash set. Never silently drop their existing lock — infer lock_method='pin' once.
+    if ((!this.state.settings.lock_method || this.state.settings.lock_method === "none") && this.state.settings.pin_hash) {
+      this.state.settings.lock_method = "pin";
+      await this.saveSettings();
+    }
     const profileRow = rows.find((r) => r.id === "profile");
     if (profileRow) this.state.profile = { ...this.state.profile, ...profileRow };
     Engine.currencySymbol = Engine.CURRENCY_SYMBOLS[this.state.profile.currency] || "৳";
@@ -115,6 +128,7 @@ const App = {
     mosque: { label: "মসজিদ", icon: "🕋" },
     school: { label: "স্কুল", icon: "🏫" },
     shop: { label: "দোকান / ব্যবসা", icon: "🏪" },
+    hostel: { label: "হোস্টেল", icon: "🏨" },
     custom: { label: "কাস্টম", icon: "🗂️" },
   },
   DEFAULT_CATEGORIES: {
@@ -144,6 +158,11 @@ const App = {
       income: [["বেতন (টিউশন)", "🎓"], ["ভর্তি ফি", "📝"], ["পরীক্ষার ফি", "📄"], ["রেজিস্ট্রেশন ফি", "🗒️"], ["দান", "🤲"], ["অনুদান", "🎁"]],
       expense: [["শিক্ষক বেতন", "👨‍🏫"], ["স্টাফ বেতন", "👥"], ["ভাড়া", "🏢"], ["বিদ্যুৎ বিল", "💡"], ["পানির বিল", "🚰"],
         ["স্টেশনারি", "✏️"], ["কম্পিউটার", "💻"], ["রক্ষণাবেক্ষণ", "🔧"], ["আসবাবপত্র", "🪑"], ["পরীক্ষা খরচ", "📄"], ["অনুষ্ঠান", "🎉"]],
+    },
+    hostel: {
+      income: [["সিট ভাড়া", "🛏️"], ["খাবার ফি", "🍽️"], ["জামানত", "💰"], ["ভর্তি ফি", "📝"], ["অন্যান্য আয়", "🔘"]],
+      expense: [["বাবুর্চি বেতন", "👨‍🍳"], ["স্টাফ বেতন", "👥"], ["বিদ্যুৎ বিল", "💡"], ["পানির বিল", "🚰"], ["গ্যাস বিল", "🔥"],
+        ["ইন্টারনেট বিল", "🌐"], ["খাদ্য সামগ্রী ক্রয়", "🛒"], ["রক্ষণাবেক্ষণ", "🔧"], ["আসবাবপত্র", "🪑"]],
     },
   },
 
@@ -178,7 +197,8 @@ const App = {
       this.state.funds, this.state.donations, this.state.salaries, this.state.members,
       this.state.inventory, this.state.sales, this.state.purchases, this.state.documents,
       this.state.tags, this.state.notes,
-      this.state.debts, this.state.bills, this.state.savingsGoals,
+      this.state.debts, this.state.bills, this.state.savingsGoals, this.state.hostelFees,
+      this.state.recurringTx, this.state.templates, this.state.auditLogs,
     ] = await Promise.all([
       Repo.accounts.all(wid),
       Repo.categories.all(wid),
@@ -198,7 +218,12 @@ const App = {
       Repo.debts.all(wid),
       Repo.bills.all(wid),
       Repo.savings_goals.all(wid),
+      Repo.hostel_fees.all(wid),
+      Repo.recurring_transactions.all(wid),
+      Repo.transaction_templates.all(wid),
+      Repo.audit_logs.all(wid),
     ]);
+    await this.generateDueRecurringTransactions();
   },
 
   async switchWorkspace(id) {
@@ -273,6 +298,14 @@ const App = {
       case "bills": return this.renderBills();
       case "weeklyreport": return this.renderWeeklyReport();
       case "yearlyreport": return this.renderYearlyReport();
+      case "residents": return this.renderResidents();
+      case "hostelfees": return this.renderHostelFees();
+      case "recurring": return this.renderRecurring();
+      case "templates": return this.renderTemplates();
+      case "auditlog": return this.renderAuditLog();
+      case "privacy": return this.renderPrivacyDashboard();
+      case "privacypolicy": return this.renderPrivacyPolicy();
+      case "globalsearch": return this.renderGlobalSearch();
       default: return "";
     }
   },
@@ -371,6 +404,32 @@ const App = {
   },
   accountById(id) {
     return this.state.accounts.find((a) => a.id === id);
+  },
+  // #93 — derived purely from actual transaction history (never fabricated): the most
+  // recently used categories of the given type, most recent first, deduplicated.
+  recentCategoryIds(type, limit = 4) {
+    const seen = new Set();
+    const ordered = [...this.state.transactions]
+      .filter((t) => t.type === type)
+      .sort((a, b) => b.created_at - a.created_at);
+    const ids = [];
+    for (const t of ordered) {
+      if (seen.has(t.category_id)) continue;
+      seen.add(t.category_id);
+      ids.push(t.category_id);
+      if (ids.length >= limit) break;
+    }
+    return ids;
+  },
+  _recentCategoryChipsHTML(type) {
+    const ids = this.recentCategoryIds(type);
+    if (!ids.length) return "";
+    const cats = ids.map((id) => this.categoryById(id)).filter(Boolean);
+    if (!cats.length) return "";
+    return `<div class="chip-row" style="padding:0 0 8px;margin:0;">
+      <span style="font-size:11px;color:var(--text-dim);align-self:center;white-space:nowrap;">সম্প্রতি ব্যবহৃত:</span>
+      ${cats.map((c) => `<button type="button" class="chip" data-recent-cat="${c.id}" style="white-space:nowrap;">${c.icon} ${c.name}</button>`).join("")}
+    </div>`;
   },
 
   txRowHTML(t) {
@@ -626,19 +685,96 @@ const App = {
     });
     // Honest capability check — never assume support, never fake a result.
     const statusEl = document.getElementById("biometricStatus");
+    const actionWrap = document.getElementById("biometricActionWrap");
     if (statusEl) {
       if (window.PublicKeyCredential && PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) {
         PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
           .then((avail) => {
-            statusEl.textContent = avail
-              ? "✅ এই ডিভাইসে বায়োমেট্রিক (ফিঙ্গারপ্রিন্ট/ফেস) হার্ডওয়্যার শনাক্ত হয়েছে — লগইনে ব্যবহারের ফিচার এখনো যুক্ত করা হয়নি"
-              : "❌ এই ডিভাইসে বায়োমেট্রিক হার্ডওয়্যার পাওয়া যায়নি";
+            if (!avail) {
+              statusEl.textContent = "❌ এই ডিভাইসে বায়োমেট্রিক হার্ডওয়্যার পাওয়া যায়নি";
+              return;
+            }
+            if (this.state.settings.biometric_enabled) {
+              statusEl.textContent = "✅ ফিঙ্গারপ্রিন্ট/ফেস দিয়ে আনলক চালু আছে";
+              if (actionWrap) actionWrap.innerHTML = `<button class="btn outline sm" id="disableBioBtn">বায়োমেট্রিক আনলক বন্ধ করুন</button>`;
+            } else if (this.state.settings.lock_method && this.state.settings.lock_method !== "none") {
+              statusEl.textContent = "✅ এই ডিভাইসে বায়োমেট্রিক হার্ডওয়্যার শনাক্ত হয়েছে";
+              if (actionWrap) actionWrap.innerHTML = `<button class="btn gold sm" id="enableBioBtn">🔓 ফিঙ্গারপ্রিন্ট/ফেস দিয়ে আনলক চালু করুন</button>`;
+            } else {
+              statusEl.textContent = "✅ বায়োমেট্রিক হার্ডওয়্যার শনাক্ত হয়েছে — চালু করতে প্রথমে একটি লক পদ্ধতি (পিন/পাসওয়ার্ড/প্যাটার্ন) সেট করুন";
+            }
+            this.bindBiometricButtons();
           })
           .catch(() => { statusEl.textContent = "❌ বায়োমেট্রিক সাপোর্ট যাচাই করা যায়নি"; });
       } else {
         statusEl.textContent = "❌ এই ব্রাউজার/ডিভাইসে বায়োমেট্রিক প্ল্যাটফর্ম সমর্থিত নয় (Platform Limited)";
       }
     }
+  },
+
+  bindBiometricButtons() {
+    const enableBtn = document.getElementById("enableBioBtn");
+    if (enableBtn) enableBtn.addEventListener("click", async () => {
+      const ok = await this.registerBiometric();
+      if (ok) { this.toast("বায়োমেট্রিক আনলক চালু হয়েছে"); this.render(); }
+    });
+    const disableBtn = document.getElementById("disableBioBtn");
+    if (disableBtn) disableBtn.addEventListener("click", async () => {
+      await this.disableBiometric();
+      this.toast("বায়োমেট্রিক আনলক বন্ধ হয়েছে");
+      this.render();
+    });
+  },
+
+  // ---- WebAuthn platform authenticator (#2C) — real registration/assertion, never faked ----
+  async registerBiometric() {
+    if (!this.state.settings.lock_method || this.state.settings.lock_method === "none") { this.toast("প্রথমে একটি লক পদ্ধতি (পিন/পাসওয়ার্ড/প্যাটার্ন) চালু করুন"); return false; }
+    try {
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const userId = crypto.getRandomValues(new Uint8Array(16));
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          challenge,
+          rp: { name: "হিসাবঘর" },
+          user: { id: userId, name: "hishabghor-user", displayName: "হিসাবঘর ব্যবহারকারী" },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required" },
+          timeout: 60000,
+          attestation: "none",
+        },
+      });
+      if (!cred) return false;
+      this.state.settings.biometric_credential_id = this.bufToB64(cred.rawId);
+      this.state.settings.biometric_enabled = true;
+      await this.saveSettings();
+      return true;
+    } catch (err) {
+      this.toast("বায়োমেট্রিক নিবন্ধন ব্যর্থ হয়েছে বা বাতিল করা হয়েছে");
+      return false;
+    }
+  },
+  async authenticateBiometric() {
+    if (!this.state.settings.biometric_credential_id) return false;
+    try {
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const credId = this.b64ToBuf(this.state.settings.biometric_credential_id);
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge,
+          allowCredentials: [{ id: credId, type: "public-key" }],
+          userVerification: "required",
+          timeout: 60000,
+        },
+      });
+      return !!assertion;
+    } catch (err) {
+      return false;
+    }
+  },
+  async disableBiometric() {
+    this.state.settings.biometric_enabled = false;
+    this.state.settings.biometric_credential_id = null;
+    await this.saveSettings();
   },
 
   // ---------------------------------------------------------
@@ -711,27 +847,52 @@ const App = {
 
         <div class="section-title">নিরাপত্তা</div>
         <div class="card" style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;">
-          <button class="btn outline block" id="pinBtn">${s.pin_hash ? "পিন পরিবর্তন / বন্ধ করুন" : "পিন লক চালু করুন"}</button>
-          ${s.pin_hash ? `<div class="field" style="margin:0;"><label>অটো-লক</label>
+          <button class="btn outline block" id="lockMethodBtn">${this.LOCK_METHOD_LABELS[s.lock_method || "none"] === "বন্ধ" ? "লক চালু করুন" : `লক পদ্ধতি: ${this.LOCK_METHOD_LABELS[s.lock_method]} — পরিবর্তন/বন্ধ করুন`}</button>
+          ${s.lock_method && s.lock_method !== "none" ? `<div class="field" style="margin:0;"><label>অটো-লক</label>
             <select id="autoLockSelect">${Object.entries(this.AUTO_LOCK_LABELS).map(([k, v]) => `<option value="${k}" ${(s.auto_lock || "never") === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>`
-            : `<div style="font-size:12px;color:var(--text-dim);">পিন লক চালু করলে অটো-লক টাইমার সেট করা যাবে</div>`}
+            : `<div style="font-size:12px;color:var(--text-dim);">লক চালু করলে অটো-লক টাইমার সেট করা যাবে</div>`}
           <label style="display:flex;align-items:center;gap:10px;font-size:13.5px;">
             <input type="checkbox" id="hideBalToggle" ${s.hide_balance ? "checked" : ""}/> সবসময় ব্যালেন্স লুকান
           </label>
           <div id="biometricStatus" style="font-size:12px;color:var(--text-dim);">🔍 বায়োমেট্রিক সাপোর্ট পরীক্ষা করা হচ্ছে...</div>
-          <div style="font-size:11px;color:var(--text-dim);">পাসওয়ার্ড লক ও প্যাটার্ন লক এখনো যুক্ত করা হয়নি — বর্তমানে শুধু পিন লক সমর্থিত</div>
+          <div id="biometricActionWrap"></div>
         </div>
 
         <div class="section-title">ডেটা</div>
         <div class="card" style="display:flex;flex-direction:column;gap:10px;">
-          <button class="btn gold block" id="exportEncBtn">🔒 এনক্রিপ্টেড ব্যাকআপ (সুপারিশকৃত)</button>
-          <button class="btn outline block" id="exportJsonBtn">⭳ সাধারণ ব্যাকআপ (JSON)</button>
-          <button class="btn outline block" id="exportCsvBtn">⭳ লেনদেন CSV এক্সপোর্ট</button>
-          <label class="btn outline block" style="text-align:center;cursor:pointer;">
-            ⭱ ব্যাকআপ পুনরুদ্ধার করুন (.json বা .habackup)
+          <button class="btn gold block" id="exportEncBtn" style="justify-content:flex-start;text-align:left;">
+            <span style="font-size:20px;margin-right:10px;">🔒</span>
+            <span>
+              <div style="font-weight:700;">এনক্রিপ্টেড ব্যাকআপ ডাউনলোড করুন</div>
+              <div style="font-size:11px;font-weight:400;opacity:.85;">সুপারিশকৃত — একটি পাসওয়ার্ড দিয়ে সুরক্ষিত থাকবে</div>
+            </span>
+          </button>
+          <button class="btn outline block" id="exportJsonBtn" style="justify-content:flex-start;text-align:left;">
+            <span style="font-size:20px;margin-right:10px;">📥</span>
+            <span>
+              <div style="font-weight:700;">সম্পূর্ণ ব্যাকআপ ডাউনলোড করুন</div>
+              <div style="font-size:11px;color:var(--text-dim);">সব হিসাব, লেনদেন ও সেটিংস — পাসওয়ার্ড ছাড়া</div>
+            </span>
+          </button>
+          <button class="btn outline block" id="exportCsvBtn" style="justify-content:flex-start;text-align:left;">
+            <span style="font-size:20px;margin-right:10px;">📊</span>
+            <span>
+              <div style="font-weight:700;">লেনদেনের তালিকা ডাউনলোড করুন</div>
+              <div style="font-size:11px;color:var(--text-dim);">এক্সেল বা স্প্রেডশিট অ্যাপে খোলা যাবে</div>
+            </span>
+          </button>
+          <label class="btn outline block" style="cursor:pointer;justify-content:flex-start;text-align:left;">
+            <span style="font-size:20px;margin-right:10px;">📤</span>
+            <span>
+              <div style="font-weight:700;">আগের ব্যাকআপ থেকে পুনরুদ্ধার করুন</div>
+              <div style="font-size:11px;color:var(--text-dim);">আপনার ডাউনলোড করা ব্যাকআপ ফাইল বেছে নিন</div>
+            </span>
             <input type="file" id="importFile" accept="application/json,.habackup" class="hidden"/>
           </label>
         </div>
+        <p style="font-size:11px;color:var(--text-dim);margin-top:10px;line-height:1.6;">
+          📄 পিডিএফ আকারে ডাউনলোডের ব্যবস্থা এখনো যুক্ত করা হয়নি। উপরের অপশনগুলো ব্যাকআপ ফাইল বা স্প্রেডশিট ফরম্যাটে ডাউনলোড হয় — পিডিএফ নয়।
+        </p>
         <p style="font-size:11.5px;color:var(--text-dim);margin-top:14px;text-align:center;">
           হিসাবঘর · সম্পূর্ণ অফলাইন · কোনো থার্ড-পার্টি অ্যানালিটিক্স নেই
         </p>
@@ -948,8 +1109,8 @@ const App = {
         this.render();
       })
     );
-    const pinBtn = document.getElementById("pinBtn");
-    if (pinBtn) pinBtn.addEventListener("click", () => this.openPinSetup());
+    const lockMethodBtn = document.getElementById("lockMethodBtn");
+    if (lockMethodBtn) lockMethodBtn.addEventListener("click", () => this.openLockMethodSheet());
     const hideBalToggle = document.getElementById("hideBalToggle");
     if (hideBalToggle) hideBalToggle.addEventListener("change", async (e) => {
       this.state.settings.hide_balance = e.target.checked;
@@ -989,6 +1150,11 @@ const App = {
       ["savingsgoals", "🎯", "সঞ্চয় লক্ষ্য", "সঞ্চয়ের লক্ষ্য নির্ধারণ ও অগ্রগতি দেখুন"],
       ["debts", "🤝", "দেনা-পাওনা", "কার কাছে পাওনা, কাকে দেনা তার হিসাব"],
       ["bills", "🧾", "বিল ব্যবস্থাপনা", "বিদ্যুৎ, পানি, ইন্টারনেট ইত্যাদি বিল ট্র্যাক করুন"],
+      ["recurring", "🔁", "রিকারিং লেনদেন", "প্রতিদিন/সপ্তাহ/মাস/বছর স্বয়ংক্রিয় লেনদেন তৈরি হবে"],
+      ["templates", "⚡", "লেনদেন টেমপ্লেট", "এক ট্যাপে বারবার ব্যবহৃত লেনদেন যোগ করুন"],
+      ["auditlog", "🕵️", "অডিট লগ", "কে কখন কী পরিবর্তন করেছে তার ইতিহাস"],
+      ["globalsearch", "🔎", "সব জায়গায় খুঁজুন", "লেনদেন, হিসাব, বিভাগ, নোট — সবকিছুতে একসাথে খুঁজুন"],
+      ["privacy", "🛡️", "প্রাইভেসি ড্যাশবোর্ড", "আপনার ডেটা কোথায় থাকে ও কীভাবে সুরক্ষিত তা দেখুন"],
     ];
     const community = [
       ["funds", "🕌", "ফান্ড", "জেনারেল, যাকাত, সদকা ফান্ড পরিচালনা"],
@@ -1002,9 +1168,14 @@ const App = {
       ["purchases", "🛒", "ক্রয়", "সরবরাহকারীর কাছ থেকে ক্রয় রেকর্ড করুন"],
       ["ledger", "📒", "গ্রাহক/সরবরাহকারী হিসাব", "কার কাছে কত পাওনা/দেনা দেখুন"],
     ];
+    const hostel = [
+      ["residents", "🧑‍🎓", "ছাত্র/ছাত্রী", "থাকার তথ্য, রুম/সিট ও অভিভাবকের যোগাযোগ ব্যবস্থাপনা"],
+      ["hostelfees", "🛏️", "সিট ভাড়া আদায়", "মাসিক সিট ভাড়া/খাবার ফি সংগ্রহ ও বকেয়া ট্র্যাক করুন"],
+    ];
     let tiles = [...common];
     if (["madrasa", "mosque", "school"].includes(ws?.type)) tiles = [...community, ...common];
     if (ws?.type === "shop") tiles = [...shop, ...common];
+    if (ws?.type === "hostel") tiles = [...hostel, ...common];
 
     return `
       <div class="section">
@@ -1164,7 +1335,7 @@ const App = {
       <div class="sheet-handle"></div>
       <img src="${doc.dataUrl}" style="width:100%;border-radius:12px;margin-bottom:14px;"/>
       <div style="display:flex;gap:8px;">
-        <a class="btn outline block" href="${doc.dataUrl}" download="${doc.name}">⭳ ডাউনলোড</a>
+        <a class="btn outline block" href="${doc.dataUrl}" download="${doc.name}">📥 ডাউনলোড</a>
         <button class="btn danger block" id="delPhotoBtn">মুছুন</button>
       </div>`);
     document.getElementById("delPhotoBtn").addEventListener("click", async () => {
@@ -1442,12 +1613,24 @@ const App = {
   renderInventory() {
     const items = this.state.inventory;
     const value = Engine.inventoryValue(items);
+    const lowStock = items.filter((i) => (i.low_stock_alert || 0) > 0 && (i.stock_qty || 0) <= i.low_stock_alert);
     return `
       ${this.backLink()}
       <div class="balance-hero" style="margin-top:0;">
         <div class="label">মোট স্টক মূল্য (ক্রয়মূল্যে)</div>
         <div class="amount">${Engine.format(value)}</div>
       </div>
+      ${lowStock.length ? `
+      <div class="section-title" style="color:var(--terracotta);">⚠️ কম মজুদ — ${lowStock.length}টি পণ্য</div>
+      <div class="section" style="padding-top:0;">
+        <div class="ledger" style="border-color:var(--terracotta);">
+          ${lowStock.map((i) => `
+            <div class="ledger-row" data-open-item="${i.id}">
+              <div class="icon">⚠️</div>
+              <div class="meta"><div class="title">${i.name}</div><div class="subtitle">বর্তমান মজুদ: ${i.stock_qty || 0} ${i.unit || "পিস"} · সর্বনিম্ন: ${i.low_stock_alert} ${i.unit || "পিস"}</div></div>
+            </div>`).join("")}
+        </div>
+      </div>` : ""}
       <div class="section"><button class="btn gold block" id="addItemBtn">+ নতুন পণ্য</button></div>
       <div class="section" style="padding-top:0;">
         <div class="ledger">
@@ -1455,7 +1638,7 @@ const App = {
             <div class="ledger-row" data-open-item="${i.id}">
               <div class="icon">📦</div>
               <div class="meta"><div class="title">${i.name}</div><div class="subtitle">মজুদ: ${i.stock_qty || 0} ${i.unit || "পিস"} · বিক্রয়মূল্য ${Engine.format(i.sale_price || 0)}</div></div>
-              <div class="amount neutral">${(i.stock_qty || 0) <= (i.low_stock_alert || 0) ? "⚠️" : ""}</div>
+              <div class="amount neutral">${(i.low_stock_alert || 0) > 0 && (i.stock_qty || 0) <= i.low_stock_alert ? "⚠️" : ""}</div>
             </div>`).join("") : this.emptyState("📦", "কোনো পণ্য নেই", "পণ্য যোগ করে স্টক ব্যবস্থাপনা শুরু করুন")}
         </div>
       </div>`;
@@ -1780,13 +1963,150 @@ const App = {
   },
 
   // ---------------------------------------------------------
+  // 🧑‍🎓 HOSTEL RESIDENTS — room/seat, guardian contact, monthly fee, active/left status
+  // ---------------------------------------------------------
+  renderResidents() {
+    const residents = this.membersByRole("resident");
+    return `
+      ${this.backLink()}
+      <div class="section"><button class="btn gold block" id="addResidentBtn">+ ছাত্র/ছাত্রী যোগ করুন</button></div>
+      <div class="section" style="padding-top:0;">
+        <div class="ledger">
+          ${residents.length ? residents.map((r) => `
+            <div class="ledger-row" data-open-resident="${r.id}">
+              <div class="icon">🧑‍🎓</div>
+              <div class="meta"><div class="title">${this.escape(r.name)}</div>
+                <div class="subtitle">${r.room_no ? "রুম " + this.escape(r.room_no) : ""}${r.seat_no ? " · সিট " + this.escape(r.seat_no) : ""}${r.phone ? " · " + this.escape(r.phone) : ""}</div></div>
+              <span class="chip ${r.status === "left" ? "" : "active"}" style="font-size:10.5px;padding:3px 10px;">${r.status === "left" ? "চলে গেছে" : "বর্তমান"}</span>
+            </div>`).join("") : this.emptyState("🧑‍🎓", "কোনো ছাত্র/ছাত্রী নেই", "হোস্টেলে থাকা ছাত্র/ছাত্রী যোগ করুন")}
+        </div>
+      </div>`;
+  },
+  bind_residents() {
+    const btn = document.getElementById("addResidentBtn");
+    if (btn) btn.addEventListener("click", () => this.openResidentSheet());
+    document.querySelectorAll("[data-open-resident]").forEach((el) =>
+      el.addEventListener("click", () => this.openResidentSheet(el.dataset.openResident))
+    );
+  },
+  openResidentSheet(editId) {
+    const editing = editId ? this.state.members.find((m) => m.id === editId) : null;
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2>${editing ? "তথ্য সম্পাদনা" : "নতুন ছাত্র/ছাত্রী"}</h2>
+      <form id="residentForm">
+        <div class="field"><label>নাম</label><input required type="text" name="name" value="${editing ? this.escape(editing.name) : ""}"/></div>
+        <div class="field"><label>ফোন (ঐচ্ছিক)</label><input type="text" name="phone" value="${editing ? this.escape(editing.phone || "") : ""}"/></div>
+        <div class="field"><label>অভিভাবকের ফোন (ঐচ্ছিক)</label><input type="text" name="guardian_phone" value="${editing ? this.escape(editing.guardian_phone || "") : ""}"/></div>
+        <div class="field"><label>রুম নম্বর (ঐচ্ছিক)</label><input type="text" name="room_no" value="${editing ? this.escape(editing.room_no || "") : ""}"/></div>
+        <div class="field"><label>সিট নম্বর (ঐচ্ছিক)</label><input type="text" name="seat_no" value="${editing ? this.escape(editing.seat_no || "") : ""}"/></div>
+        <div class="field"><label>মাসিক সিট ভাড়া (ঐচ্ছিক, ৳)</label><input type="number" step="0.01" min="0" name="monthly_fee" value="${editing?.monthly_fee ? Engine.toTaka(editing.monthly_fee) : ""}"/></div>
+        <div class="field"><label>ঠিকানা (ঐচ্ছিক)</label><input type="text" name="address" value="${editing ? this.escape(editing.address || "") : ""}"/></div>
+        ${editing ? `<div class="field"><label>অবস্থা</label>
+          <select name="status"><option value="active" ${(editing.status || "active") === "active" ? "selected" : ""}>বর্তমানে আছে</option><option value="left" ${editing.status === "left" ? "selected" : ""}>চলে গেছে</option></select></div>` : ""}
+        <button class="btn gold block" type="submit">${editing ? "সংরক্ষণ করুন" : "যোগ করুন"}</button>
+        ${editing ? `<button type="button" class="btn danger block" style="margin-top:10px;" id="delResidentBtn">মুছুন</button>` : ""}
+      </form>`);
+    document.getElementById("residentForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      await Repo.members.put({
+        id: editing?.id, workspace_id: this.state.activeWorkspaceId, role: "resident",
+        name: fd.get("name").trim(), phone: fd.get("phone").trim(), guardian_phone: fd.get("guardian_phone").trim(),
+        room_no: fd.get("room_no").trim(), seat_no: fd.get("seat_no").trim(),
+        monthly_fee: fd.get("monthly_fee") ? Engine.toPaisa(fd.get("monthly_fee")) : 0,
+        address: fd.get("address").trim(), status: editing ? fd.get("status") : "active",
+      });
+      await this.enterActiveWorkspace();
+      this.closeSheet(); this.render();
+      this.toast(editing ? "সংরক্ষণ হয়েছে" : "যোগ করা হয়েছে");
+    });
+    const del = document.getElementById("delResidentBtn");
+    if (del) del.addEventListener("click", async () => {
+      const inUse = this.state.hostelFees.some((f) => f.resident_id === editing.id);
+      if (inUse) { this.toast("এই ছাত্র/ছাত্রীর ফি রেকর্ড আছে, মুছে ফেলা যাবে না — বদলে \"চলে গেছে\" করুন"); return; }
+      await Repo.members.remove(editing.id);
+      await this.enterActiveWorkspace();
+      this.closeSheet(); this.render();
+      this.toast("মুছে ফেলা হয়েছে");
+    });
+  },
+
+  // ---------------------------------------------------------
+  // 🛏️ HOSTEL FEE COLLECTION — monthly seat/food fee, same linked-transaction pattern as salaries
+  // ---------------------------------------------------------
+  renderHostelFees() {
+    const residents = this.membersByRole("resident").filter((r) => (r.status || "active") === "active");
+    const { start } = Engine.monthRange();
+    return `
+      ${this.backLink()}
+      <div class="section-title" style="margin-top:0;">${this.monthLabel()}</div>
+      <div class="section" style="padding-top:0;">
+        <div class="ledger">
+          ${residents.length ? residents.map((r) => {
+            const paidRec = this.state.hostelFees.find((f) => f.resident_id === r.id && f.month === start);
+            return `
+            <div class="ledger-row">
+              <div class="icon">🛏️</div>
+              <div class="meta"><div class="title">${this.escape(r.name)}</div>
+                <div class="subtitle">${r.room_no ? "রুম " + this.escape(r.room_no) : ""}${r.monthly_fee ? " · " + Engine.format(r.monthly_fee) : ""}</div></div>
+              ${paidRec
+                ? `<span class="chip active" style="font-size:11px;">আদায় হয়েছে</span>`
+                : `<button class="btn sm gold" data-collect-fee="${r.id}">আদায় করুন</button>`}
+            </div>`;
+          }).join("") : this.emptyState("🛏️", "কোনো বর্তমান ছাত্র/ছাত্রী নেই", "প্রথমে ছাত্র/ছাত্রী যোগ করুন")}
+        </div>
+      </div>`;
+  },
+  bind_hostelfees() {
+    document.querySelectorAll("[data-collect-fee]").forEach((el) =>
+      el.addEventListener("click", () => this.openCollectHostelFeeSheet(el.dataset.collectFee))
+    );
+  },
+  openCollectHostelFeeSheet(residentId) {
+    const resident = this.state.members.find((m) => m.id === residentId);
+    const { start } = Engine.monthRange();
+    if (!this.state.accounts.length) { this.toast("প্রথমে একটি হিসাব যোগ করুন"); return; }
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2>${this.escape(resident.name)} — সিট ভাড়া আদায়</h2>
+      <form id="collectFeeForm">
+        <div class="field"><label>পরিমাণ (৳)</label><input required type="number" step="0.01" min="0.01" name="amount" value="${resident.monthly_fee ? Engine.toTaka(resident.monthly_fee) : ""}"/></div>
+        <div class="field"><label>যে হিসাবে জমা</label>
+          <select name="account_id">${this.state.accounts.map((a) => `<option value="${a.id}">${a.name}</option>`).join("")}</select></div>
+        <div class="field"><label>তারিখ</label><input required type="date" name="date" value="${Engine.iso(new Date())}"/></div>
+        <button class="btn gold block" type="submit">আদায় সংরক্ষণ করুন</button>
+      </form>`);
+    document.getElementById("collectFeeForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const cat = await this.getOrCreateCategory("সিট ভাড়া", "income", "🛏️");
+      const amount = Engine.toPaisa(fd.get("amount"));
+      const tx = await Repo.transactions.put({
+        workspace_id: this.state.activeWorkspaceId, type: "income", amount,
+        category_id: cat.id, account_id: fd.get("account_id"), date: fd.get("date"),
+        note: `সিট ভাড়া — ${resident.name}`,
+      });
+      await Repo.hostel_fees.put({
+        workspace_id: this.state.activeWorkspaceId, resident_id: residentId,
+        month: start, amount, paid_date: fd.get("date"), transaction_id: tx.id,
+      });
+      await this.enterActiveWorkspace();
+      this.closeSheet(); this.render();
+      this.toast("আদায় সংরক্ষণ হয়েছে");
+    });
+  },
+
+  // ---------------------------------------------------------
   // 📊 REPORTS & CHARTS (canvas, fully offline, printable)
   // ---------------------------------------------------------
   renderReports() {
     return `
       ${this.backLink()}
-      <div class="section">
+      <div class="section" style="display:flex;gap:8px;">
         <button class="btn outline block" id="printReportBtn">🖨️ প্রিন্ট করুন</button>
+        <button class="btn outline block" id="copyReportBtn">📋 কপি করুন</button>
+        <button class="btn outline block" id="shareReportBtn">📤 শেয়ার করুন</button>
       </div>
       <div class="section-title">এই মাসের খরচ বিভাগ অনুযায়ী</div>
       <div class="section" style="padding-top:0;">
@@ -1799,9 +2119,59 @@ const App = {
         <div class="legend"><span class="li"><span class="sw" style="background:var(--emerald)"></span>আয়</span><span class="li"><span class="sw" style="background:var(--terracotta)"></span>খরচ</span></div></div>
       </div>`;
   },
+  reportSummaryText() {
+    const { start, end } = Engine.monthRange();
+    const { income, expense } = Engine.periodTotals(this.state.transactions, start, end);
+    const breakdown = Engine.categoryBreakdown(this.state.transactions, start, end, "expense");
+    const lines = [
+      `হিসাবঘর — ${this.activeWorkspace?.name || ""} — মাসিক সারাংশ`,
+      `মাস: ${this.formatDate(start).split(" ").slice(1).join(" ")}`,
+      `মোট আয়: ${Engine.format(income)}`,
+      `মোট খরচ: ${Engine.format(expense)}`,
+      `সঞ্চয়: ${Engine.format(income - expense)}`,
+      "",
+      "বিভাগ অনুযায়ী খরচ:",
+      ...breakdown.map((b) => `- ${this.categoryById(b.category_id)?.name || "?"}: ${Engine.format(b.amount)}`),
+    ];
+    return lines.join("\n");
+  },
   bind_reports() {
     const printBtn = document.getElementById("printReportBtn");
     if (printBtn) printBtn.addEventListener("click", () => window.print());
+    const copyBtn = document.getElementById("copyReportBtn");
+    if (copyBtn) copyBtn.addEventListener("click", async () => {
+      const text = this.reportSummaryText();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          this.toast("রিপোর্ট কপি হয়েছে");
+        } catch (err) {
+          this.toast("কপি করা যায়নি — ব্রাউজার অনুমতি দেয়নি");
+        }
+      } else {
+        this.toast("এই ব্রাউজারে কপি সমর্থিত নয়");
+      }
+    });
+    const shareBtn = document.getElementById("shareReportBtn");
+    if (shareBtn) shareBtn.addEventListener("click", async () => {
+      const text = this.reportSummaryText();
+      if (navigator.share) {
+        try {
+          await navigator.share({ title: "হিসাবঘর রিপোর্ট", text });
+        } catch (err) {
+          if (err.name !== "AbortError") this.toast("শেয়ার করা যায়নি");
+        }
+      } else if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          this.toast("এই ব্রাউজারে শেয়ার সমর্থিত নয় — রিপোর্ট কপি করা হয়েছে");
+        } catch (err) {
+          this.toast("এই ব্রাউজারে শেয়ার সমর্থিত নয়");
+        }
+      } else {
+        this.toast("এই ব্রাউজারে শেয়ার সমর্থিত নয়");
+      }
+    });
     this.drawPieChart();
     this.drawBarChart();
   },
@@ -2344,6 +2714,391 @@ const App = {
     });
   },
 
+  // ---------------------------------------------------------
+  // 🔁 RECURRING TRANSACTIONS (#38) — duplicate-safe generation
+  // ---------------------------------------------------------
+  FREQUENCY_LABELS: { daily: "প্রতিদিন", weekly: "প্রতি সপ্তাহে", monthly: "প্রতি মাসে", yearly: "প্রতি বছর", custom: "কাস্টম (দিন)" },
+
+  // Called every time a workspace is (re)entered. For each ACTIVE recurring template,
+  // computes every occurrence date up to today and creates a transaction for any date
+  // that doesn't already have one — checked via recurring_id+date, so calling this
+  // repeatedly (every reload/switch) can never create the same occurrence twice.
+  async generateDueRecurringTransactions() {
+    const today = Engine.iso(new Date());
+    for (const r of this.state.recurringTx) {
+      if (!r.active) continue;
+      const occurrences = Engine.recurringOccurrences(r, today);
+      for (const date of occurrences) {
+        const exists = this.state.transactions.some((t) => t.recurring_id === r.id && t.date === date);
+        if (exists) continue;
+        const tx = await Repo.transactions.put({
+          workspace_id: this.state.activeWorkspaceId, type: r.type, amount: r.amount,
+          category_id: r.category_id, account_id: r.account_id, date,
+          note: r.note || r.name, recurring_id: r.id,
+        });
+        this.state.transactions.push(tx);
+      }
+    }
+  },
+
+  renderRecurring() {
+    const items = this.state.recurringTx;
+    return `
+      ${this.backLink()}
+      <div class="section"><button class="btn gold block" id="addRecurringBtn">+ নতুন রিকারিং লেনদেন</button></div>
+      <div class="section" style="padding-top:0;">
+        ${items.length ? `<div class="ledger">${items.map((r) => {
+          const cat = this.categoryById(r.category_id);
+          return `
+          <div class="ledger-row" data-open-recurring="${r.id}">
+            <div class="icon">${r.active ? "🔁" : "⏸️"}</div>
+            <div class="meta"><div class="title">${this.escape(r.name)}</div>
+              <div class="subtitle">${this.FREQUENCY_LABELS[r.frequency]} · ${cat?.name || ""} · ${r.active ? "সক্রিয়" : "নিষ্ক্রিয়"}</div></div>
+            <div class="amount ${r.type === "income" ? "in" : "out"}">${Engine.format(r.amount)}</div>
+          </div>`;
+        }).join("")}</div>` : this.emptyState("🔁", "কোনো রিকারিং লেনদেন নেই", "বিল বা বেতনের মতো পুনরাবৃত্ত লেনদেন স্বয়ংক্রিয় করুন")}
+      </div>`;
+  },
+  bind_recurring() {
+    const btn = document.getElementById("addRecurringBtn");
+    if (btn) btn.addEventListener("click", () => this.openRecurringSheet());
+    document.querySelectorAll("[data-open-recurring]").forEach((el) =>
+      el.addEventListener("click", () => this.openRecurringSheet(el.dataset.openRecurring))
+    );
+  },
+  openRecurringSheet(editId) {
+    const editing = editId ? this.state.recurringTx.find((r) => r.id === editId) : null;
+    const type = editing?.type || "expense";
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2>${editing ? "সম্পাদনা" : "নতুন রিকারিং লেনদেন"}</h2>
+      <form id="recurringForm">
+        <div class="field"><label>নাম</label><input required type="text" name="name" value="${editing ? this.escape(editing.name) : ""}" placeholder="যেমন: বাড়ি ভাড়া"/></div>
+        <div class="seg" style="margin-bottom:14px;">
+          <button type="button" data-rtype="income" class="${type === "income" ? "active" : ""}">আয়</button>
+          <button type="button" data-rtype="expense" class="${type === "expense" ? "active out" : ""}">খরচ</button>
+        </div>
+        <input type="hidden" name="type" value="${type}"/>
+        <div class="field"><label>পরিমাণ (৳)</label><input required type="number" step="0.01" min="0.01" name="amount" value="${editing ? Engine.toTaka(editing.amount) : ""}"/></div>
+        <div class="field"><label>বিভাগ</label><select name="category_id" id="recurCatSelect">${this.state.categories.filter((c) => c.type === type).map((c) => `<option value="${c.id}" ${editing?.category_id === c.id ? "selected" : ""}>${c.icon} ${c.name}</option>`).join("")}</select></div>
+        <div class="field"><label>হিসাব</label><select name="account_id">${this.state.accounts.map((a) => `<option value="${a.id}" ${editing?.account_id === a.id ? "selected" : ""}>${a.name}</option>`).join("")}</select></div>
+        <div class="field"><label>পুনরাবৃত্তি</label><select name="frequency" id="freqSelect">${Object.entries(this.FREQUENCY_LABELS).map(([k, v]) => `<option value="${k}" ${(editing?.frequency || "monthly") === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+        <div class="field" id="intervalField" style="${(editing?.frequency || "monthly") === "custom" ? "" : "display:none;"}"><label>প্রতি কত দিন পর</label><input type="number" min="1" name="interval_days" value="${editing?.interval_days || 30}"/></div>
+        <div class="field"><label>শুরুর তারিখ</label><input required type="date" name="start_date" value="${editing?.start_date || Engine.iso(new Date())}"/></div>
+        <div class="field"><label>শেষ তারিখ (ঐচ্ছিক)</label><input type="date" name="end_date" value="${editing?.end_date || ""}"/></div>
+        <div class="field"><label>নোট (ঐচ্ছিক)</label><input type="text" name="note" value="${editing ? this.escape(editing.note || "") : ""}"/></div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:14px;"><input type="checkbox" name="active" ${editing ? (editing.active ? "checked" : "") : "checked"}/> সক্রিয়</label>
+        <button class="btn gold block" type="submit">${editing ? "সংরক্ষণ করুন" : "তৈরি করুন"}</button>
+        ${editing ? `<button type="button" class="btn danger block" style="margin-top:10px;" id="delRecurringBtn">মুছুন</button>` : ""}
+      </form>`);
+    const sheet = document.querySelector(".sheet");
+    let curType = type;
+    sheet.querySelectorAll("[data-rtype]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        curType = btn.dataset.rtype;
+        sheet.querySelectorAll("[data-rtype]").forEach((b) => b.classList.toggle("active", b === btn));
+        sheet.querySelector('input[name="type"]').value = curType;
+        document.getElementById("recurCatSelect").innerHTML = this.state.categories.filter((c) => c.type === curType).map((c) => `<option value="${c.id}">${c.icon} ${c.name}</option>`).join("");
+      })
+    );
+    document.getElementById("freqSelect").addEventListener("change", (e) => {
+      document.getElementById("intervalField").style.display = e.target.value === "custom" ? "" : "none";
+    });
+    document.getElementById("recurringForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!this.state.accounts.length) { this.toast("প্রথমে একটি হিসাব যোগ করুন"); return; }
+      const fd = new FormData(e.target);
+      await Repo.recurring_transactions.put({
+        id: editing?.id, workspace_id: this.state.activeWorkspaceId,
+        name: fd.get("name").trim(), type: curType, amount: Engine.toPaisa(fd.get("amount")),
+        category_id: fd.get("category_id"), account_id: fd.get("account_id"),
+        frequency: fd.get("frequency"), interval_days: +fd.get("interval_days") || 30,
+        start_date: fd.get("start_date"), end_date: fd.get("end_date") || "",
+        note: fd.get("note").trim(), active: !!fd.get("active"),
+      });
+      await this.enterActiveWorkspace();
+      this.closeSheet(); this.render();
+      this.toast("সংরক্ষণ হয়েছে — নির্ধারিত তারিখে স্বয়ংক্রিয় লেনদেন তৈরি হবে");
+    });
+    const del = document.getElementById("delRecurringBtn");
+    if (del) del.addEventListener("click", async () => {
+      await Repo.recurring_transactions.remove(editing.id);
+      await this.enterActiveWorkspace();
+      this.closeSheet(); this.render();
+    });
+  },
+
+  // ---------------------------------------------------------
+  // ⚡ TRANSACTION TEMPLATES (#92)
+  // ---------------------------------------------------------
+  renderTemplates() {
+    const items = this.state.templates;
+    return `
+      ${this.backLink()}
+      <div class="section"><button class="btn gold block" id="addTemplateBtn">+ নতুন টেমপ্লেট</button></div>
+      <div class="section" style="padding-top:0;">
+        ${items.length ? `<div class="ledger">${items.map((t) => {
+          const cat = this.categoryById(t.category_id);
+          return `
+          <div class="ledger-row">
+            <div class="icon">⚡</div>
+            <div class="meta" data-edit-template="${t.id}"><div class="title">${this.escape(t.name)}</div>
+              <div class="subtitle">${cat?.name || ""} · ${Engine.format(t.amount)}</div></div>
+            <button class="btn sm gold" data-use-template="${t.id}">ব্যবহার করুন</button>
+          </div>`;
+        }).join("")}</div>` : this.emptyState("⚡", "কোনো টেমপ্লেট নেই", "বারবার করা লেনদেন টেমপ্লেট হিসেবে সেভ করুন")}
+      </div>`;
+  },
+  bind_templates() {
+    const btn = document.getElementById("addTemplateBtn");
+    if (btn) btn.addEventListener("click", () => this.openTemplateSheet());
+    document.querySelectorAll("[data-edit-template]").forEach((el) =>
+      el.addEventListener("click", () => this.openTemplateSheet(el.dataset.editTemplate))
+    );
+    document.querySelectorAll("[data-use-template]").forEach((el) =>
+      el.addEventListener("click", (e) => { e.stopPropagation(); this.useTemplate(el.dataset.useTemplate); })
+    );
+  },
+  openTemplateSheet(editId) {
+    const editing = editId ? this.state.templates.find((t) => t.id === editId) : null;
+    const type = editing?.type || "expense";
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2>${editing ? "টেমপ্লেট সম্পাদনা" : "নতুন টেমপ্লেট"}</h2>
+      <form id="templateForm">
+        <div class="field"><label>টেমপ্লেটের নাম</label><input required type="text" name="name" value="${editing ? this.escape(editing.name) : ""}" placeholder="যেমন: দুপুরের খাবার"/></div>
+        <div class="seg" style="margin-bottom:14px;">
+          <button type="button" data-ttype="income" class="${type === "income" ? "active" : ""}">আয়</button>
+          <button type="button" data-ttype="expense" class="${type === "expense" ? "active out" : ""}">খরচ</button>
+        </div>
+        <input type="hidden" name="type" value="${type}"/>
+        <div class="field"><label>পরিমাণ (৳)</label><input required type="number" step="0.01" min="0.01" name="amount" value="${editing ? Engine.toTaka(editing.amount) : ""}"/></div>
+        <div class="field"><label>বিভাগ</label><select name="category_id" id="templateCatSelect">${this.state.categories.filter((c) => c.type === type).map((c) => `<option value="${c.id}" ${editing?.category_id === c.id ? "selected" : ""}>${c.icon} ${c.name}</option>`).join("")}</select></div>
+        <div class="field"><label>হিসাব</label><select name="account_id">${this.state.accounts.map((a) => `<option value="${a.id}" ${editing?.account_id === a.id ? "selected" : ""}>${a.name}</option>`).join("")}</select></div>
+        <div class="field"><label>নোট (ঐচ্ছিক)</label><input type="text" name="note" value="${editing ? this.escape(editing.note || "") : ""}"/></div>
+        <button class="btn gold block" type="submit">${editing ? "সংরক্ষণ করুন" : "টেমপ্লেট তৈরি করুন"}</button>
+        ${editing ? `<button type="button" class="btn danger block" style="margin-top:10px;" id="delTemplateBtn">মুছুন</button>` : ""}
+      </form>`);
+    const sheet = document.querySelector(".sheet");
+    let curType = type;
+    sheet.querySelectorAll("[data-ttype]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        curType = btn.dataset.ttype;
+        sheet.querySelectorAll("[data-ttype]").forEach((b) => b.classList.toggle("active", b === btn));
+        sheet.querySelector('input[name="type"]').value = curType;
+        document.getElementById("templateCatSelect").innerHTML = this.state.categories.filter((c) => c.type === curType).map((c) => `<option value="${c.id}">${c.icon} ${c.name}</option>`).join("");
+      })
+    );
+    document.getElementById("templateForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!this.state.accounts.length) { this.toast("প্রথমে একটি হিসাব যোগ করুন"); return; }
+      const fd = new FormData(e.target);
+      await Repo.transaction_templates.put({
+        id: editing?.id, workspace_id: this.state.activeWorkspaceId,
+        name: fd.get("name").trim(), type: curType, amount: Engine.toPaisa(fd.get("amount")),
+        category_id: fd.get("category_id"), account_id: fd.get("account_id"), note: fd.get("note").trim(),
+      });
+      await this.enterActiveWorkspace();
+      this.closeSheet(); this.render();
+      this.toast("টেমপ্লেট সংরক্ষণ হয়েছে");
+    });
+    const del = document.getElementById("delTemplateBtn");
+    if (del) del.addEventListener("click", async () => {
+      await Repo.transaction_templates.remove(editing.id);
+      await this.enterActiveWorkspace();
+      this.closeSheet(); this.render();
+    });
+  },
+  async useTemplate(id) {
+    const t = this.state.templates.find((x) => x.id === id);
+    if (!t) return;
+    await Repo.transactions.put({
+      workspace_id: this.state.activeWorkspaceId, type: t.type, amount: t.amount,
+      category_id: t.category_id, account_id: t.account_id, date: Engine.iso(new Date()), note: t.note || t.name,
+    });
+    await this.enterActiveWorkspace();
+    this.render();
+    this.toast(`"${t.name}" থেকে লেনদেন যোগ হয়েছে`);
+  },
+
+  // ---------------------------------------------------------
+  // 🕵️ AUDIT LOG UI (#63) — browses existing audit_logs; never deletes records
+  // ---------------------------------------------------------
+  AUDIT_ACTION_LABELS: { approve_expense: "খরচ অনুমোদন", reject_expense: "খরচ প্রত্যাখ্যান" },
+
+  renderAuditLog() {
+    const q = (this.state.auditSearch || "").trim().toLowerCase();
+    let logs = [...this.state.auditLogs].sort((a, b) => b.at - a.at);
+    const actions = [...new Set(this.state.auditLogs.map((l) => l.action))];
+    if (this.state.auditActionFilter) logs = logs.filter((l) => l.action === this.state.auditActionFilter);
+    if (q) logs = logs.filter((l) => (l.action + " " + (l.ref_id || "")).toLowerCase().includes(q));
+    return `
+      ${this.backLink()}
+      <div class="section">
+        <input type="text" id="auditSearchInput" value="${this.escape(this.state.auditSearch || "")}" placeholder="🔍 অ্যাকশন বা আইডি খুঁজুন..."
+          style="width:100%;box-sizing:border-box;padding:11px 13px;border:1px solid var(--line);border-radius:11px;background:var(--bg-elev);"/>
+      </div>
+      ${actions.length ? `<div class="chip-row">
+        <button class="chip ${!this.state.auditActionFilter ? "active" : ""}" data-audit-filter="">সব</button>
+        ${actions.map((a) => `<button class="chip ${this.state.auditActionFilter === a ? "active" : ""}" data-audit-filter="${a}">${this.AUDIT_ACTION_LABELS[a] || a}</button>`).join("")}
+      </div>` : ""}
+      <div class="section">
+        ${logs.length ? `<div class="ledger">${logs.map((l) => `
+          <div class="ledger-row" data-open-audit="${l.id}">
+            <div class="icon">🕵️</div>
+            <div class="meta"><div class="title">${this.AUDIT_ACTION_LABELS[l.action] || l.action}</div>
+              <div class="subtitle">${new Date(l.at).toLocaleString("bn-BD")}</div></div>
+          </div>`).join("")}</div>` : this.emptyState("🕵️", "কোনো অডিট লগ নেই", "গুরুত্বপূর্ণ কাজ (যেমন খরচ অনুমোদন) করলে এখানে রেকর্ড হবে")}
+      </div>`;
+  },
+  bind_auditlog() {
+    const input = document.getElementById("auditSearchInput");
+    if (input) input.addEventListener("input", (e) => {
+      this.state.auditSearch = e.target.value;
+      this.render();
+      const el = document.getElementById("auditSearchInput");
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    });
+    document.querySelectorAll("[data-audit-filter]").forEach((el) =>
+      el.addEventListener("click", () => { this.state.auditActionFilter = el.dataset.auditFilter; this.render(); })
+    );
+    document.querySelectorAll("[data-open-audit]").forEach((el) =>
+      el.addEventListener("click", () => this.openAuditDetailSheet(el.dataset.openAudit))
+    );
+  },
+  openAuditDetailSheet(id) {
+    const log = this.state.auditLogs.find((l) => l.id === id);
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2>অডিট বিবরণ</h2>
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;font-size:13.5px;">
+        <div><strong>অ্যাকশন:</strong> ${this.AUDIT_ACTION_LABELS[log.action] || log.action}</div>
+        <div><strong>সময়:</strong> ${new Date(log.at).toLocaleString("bn-BD")}</div>
+        <div><strong>এনটিটি আইডি:</strong> ${log.ref_id || "—"}</div>
+        <div><strong>ব্যবহারকারী:</strong> আপনি (এটি একটি স্থানীয় একক-ব্যবহারকারী অ্যাপ)</div>
+        <div style="font-size:11.5px;color:var(--text-dim);border-top:1px dashed var(--line);padding-top:8px;">পুরনো/নতুন মান এই সংস্করণে রেকর্ড করা হয় না — শুধু অ্যাকশন, এনটিটি ও সময় সংরক্ষিত হয়</div>
+      </div>`);
+  },
+
+  // ---------------------------------------------------------
+  // 🛡️ PRIVACY DASHBOARD (#85) / PRIVACY POLICY (#86) — accurate, no unsupported claims
+  // ---------------------------------------------------------
+  renderPrivacyDashboard() {
+    return `
+      ${this.backLink("সেটিংস")}
+      <div class="section">
+        <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+          <div><strong>🔒 লোকাল-ফার্স্ট আর্কিটেকচার</strong><div style="font-size:12.5px;color:var(--text-dim);margin-top:4px;">আপনার সব ডেটা শুধুমাত্র এই ডিভাইসের ব্রাউজার স্টোরেজে (IndexedDB) সংরক্ষিত থাকে। কোনো ক্লাউড সার্ভারে পাঠানো হয় না, কোনো থার্ড-পার্টি অ্যানালিটিক্স নেই।</div></div>
+          <div id="storageStatus" style="font-size:13px;">🔍 স্টোরেজ তথ্য লোড হচ্ছে...</div>
+          <div style="font-size:13px;"><strong>🔐 অ্যাপ লক:</strong> <span id="lockStatusText">লোড হচ্ছে...</span></div>
+          <div style="font-size:13px;"><strong>🔔 নোটিফিকেশন অনুমতি:</strong> <span id="notifPermText">লোড হচ্ছে...</span></div>
+          <div style="font-size:13px;"><strong>📷 ক্যামেরা অনুমতি:</strong> <span style="color:var(--text-dim);">আলাদাভাবে সনাক্তযোগ্য নয় — ছবি তোলার সময় ব্রাউজার নিজে অনুমতি চায়</span></div>
+          <div style="font-size:13px;"><strong>💾 ব্যাকআপ:</strong> <span style="color:var(--text-dim);">এই অ্যাপ শেষ ব্যাকআপের সময় ট্র্যাক করে না — নিয়মিত ম্যানুয়ালি ব্যাকআপ নেওয়ার পরামর্শ দেওয়া হচ্ছে</span></div>
+        </div>
+      </div>
+      <div class="section" style="display:flex;flex-direction:column;gap:10px;">
+        <button class="btn outline block" id="gotoSettingsFromPrivacy">ব্যাকআপ / এক্সপোর্ট / ডিলিট অপশনে যান</button>
+        <button class="btn outline block" id="viewPrivacyPolicyBtn">প্রাইভেসি পলিসি দেখুন</button>
+      </div>`;
+  },
+  bind_privacy() {
+    if (navigator.storage && navigator.storage.estimate) {
+      navigator.storage.estimate().then((est) => {
+        const el = document.getElementById("storageStatus");
+        if (el && est.usage != null) el.innerHTML = `<strong>💽 ব্যবহৃত স্টোরেজ:</strong> আনুমানিক ${(est.usage / 1024 / 1024).toFixed(2)} MB`;
+      }).catch(() => {});
+    } else {
+      const el = document.getElementById("storageStatus");
+      if (el) el.textContent = "💽 এই ব্রাউজারে স্টোরেজ পরিমাপ সমর্থিত নয়";
+    }
+    const lockText = document.getElementById("lockStatusText");
+    if (lockText) {
+      const m = this.state.settings.lock_method;
+      lockText.textContent = (!m || m === "none") ? "বন্ধ আছে" : `${this.LOCK_METHOD_LABELS[m]} চালু আছে${this.state.settings.biometric_enabled ? " + বায়োমেট্রিক" : ""}`;
+    }
+    const notifText = document.getElementById("notifPermText");
+    if (notifText) {
+      if ("Notification" in window) notifText.textContent = { granted: "অনুমোদিত", denied: "প্রত্যাখ্যাত", default: "এখনো জিজ্ঞাসা করা হয়নি" }[Notification.permission];
+      else notifText.textContent = "এই ব্রাউজারে সমর্থিত নয়";
+    }
+    const goBtn = document.getElementById("gotoSettingsFromPrivacy");
+    if (goBtn) goBtn.addEventListener("click", () => { this.state.route = "settings"; this.render(); });
+    const policyBtn = document.getElementById("viewPrivacyPolicyBtn");
+    if (policyBtn) policyBtn.addEventListener("click", () => { this.state.route = "privacypolicy"; this.render(); });
+  },
+  renderPrivacyPolicy() {
+    return `
+      ${this.backLink("প্রাইভেসি")}
+      <div class="section">
+        <div class="card" style="display:flex;flex-direction:column;gap:14px;font-size:13.5px;line-height:1.7;">
+          <div><strong>স্থানীয় সংরক্ষণ</strong><br/>হিসাবঘর অ্যাপের সব ডেটা (হিসাব, লেনদেন, ছবি, নোট ইত্যাদি) শুধুমাত্র আপনার ডিভাইসের ব্রাউজার স্টোরেজে (IndexedDB) থাকে।</div>
+          <div><strong>কোনো ক্লাউড সিঙ্ক নেই</strong><br/>এই অ্যাপ কোনো সার্ভারে ডেটা পাঠায় না, কোনো অ্যাকাউন্ট তৈরি করতে হয় না।</div>
+          <div><strong>ক্যামেরা ব্যবহার</strong><br/>শুধুমাত্র আপনি খাতার ছবি বা প্রোফাইল ছবি তুলতে চাইলে ব্রাউজার ক্যামেরা অ্যাক্সেসের অনুমতি চায়। ছবি সরাসরি আপনার ডিভাইসে সংরক্ষিত হয়।</div>
+          <div><strong>ছবি সংরক্ষণ</strong><br/>সব ছবি (খাতা, প্রোফাইল) IndexedDB-তে সংরক্ষিত হয় — কোনো বাহ্যিক সার্ভারে আপলোড হয় না।</div>
+          <div><strong>নোটিফিকেশন</strong><br/>ব্রাউজার নোটিফিকেশন অনুমতি দিলে শুধুমাত্র স্থানীয়ভাবে (এই ডিভাইসেই) রিমাইন্ডার দেখানো হয়।</div>
+          <div><strong>ব্যাকআপ ও পুনরুদ্ধার</strong><br/>ব্যাকআপ ফাইল আপনার ডিভাইসে ডাউনলোড হয় — আপনি নিজে সেটা সংরক্ষণ বা শেয়ার করেন। এনক্রিপ্টেড ব্যাকআপে AES-GCM এনক্রিপশন ব্যবহৃত হয়।</div>
+          <div><strong>ডেটা মুছে ফেলা</strong><br/>অ্যাপ আনইনস্টল করলে বা ব্রাউজার ডেটা ক্লিয়ার করলে সব তথ্য স্থায়ীভাবে মুছে যাবে — কোনো ক্লাউড কপি থাকে না, তাই ব্যাকআপ ছাড়া পুনরুদ্ধার সম্ভব নয়।</div>
+          <div><strong>নিরাপত্তার সীমাবদ্ধতা</strong><br/>পিন/পাসওয়ার্ড/প্যাটার্ন লক এই ডিভাইসেই যাচাই হয় — এটি একটি সাধারণ সুরক্ষা স্তর, ব্যাংকিং-গ্রেড নিরাপত্তা নয়।</div>
+        </div>
+      </div>`;
+  },
+
+  // ---------------------------------------------------------
+  // 🔎 GLOBAL SEARCH (#96) — searches across every entity type, workspace-scoped
+  // ---------------------------------------------------------
+  _computeGlobalSearchResults(q) {
+    const results = [];
+    this.state.transactions.forEach((t) => {
+      const cat = this.categoryById(t.category_id), acc = this.accountById(t.account_id);
+      const hay = [Engine.toTaka(t.amount).toString(), cat?.name, acc?.name, t.note, t.date].filter(Boolean).join(" ").toLowerCase();
+      if (hay.includes(q)) results.push({ type: "লেনদেন", icon: "📜", title: `${cat?.name || ""} — ${Engine.format(t.amount)}`, sub: this.formatDate(t.date), goto: () => this.openTxSheet(null, t.id) });
+    });
+    this.state.accounts.forEach((a) => { if (a.name.toLowerCase().includes(q)) results.push({ type: "হিসাব", icon: "🏦", title: a.name, sub: this.ACCOUNT_TYPE_LABELS[a.type] || a.type, goto: () => this.openAccountSheet(a.id) }); });
+    this.state.categories.forEach((c) => { if (c.name.toLowerCase().includes(q)) results.push({ type: "বিভাগ", icon: c.icon, title: c.name, sub: c.type === "income" ? "আয়" : "খরচ", goto: () => this.openCategorySheet(c.id) }); });
+    this.state.notes.forEach((n) => { if (((n.title || "") + " " + (n.body || "")).toLowerCase().includes(q)) results.push({ type: "নোট", icon: "📝", title: n.title || "শিরোনামহীন", sub: (n.body || "").slice(0, 40), goto: () => this.openNoteSheet(n.id) }); });
+    [...this.membersByRole("customer"), ...this.membersByRole("supplier")].forEach((m) => { if (m.name.toLowerCase().includes(q)) results.push({ type: m.role === "customer" ? "গ্রাহক" : "সরবরাহকারী", icon: "🧑", title: m.name, sub: m.phone || "", goto: () => this.openPaymentSheet(m.id) }); });
+    this.state.inventory.forEach((i) => { if (i.name.toLowerCase().includes(q)) results.push({ type: "পণ্য", icon: "📦", title: i.name, sub: `মজুদ: ${i.stock_qty || 0}`, goto: () => this.openItemSheet(i.id) }); });
+    this.state.documents.forEach((d) => { if ((d.name || "").toLowerCase().includes(q)) results.push({ type: "ডকুমেন্ট", icon: "📸", title: d.name, sub: `${d.year}/${d.month}`, goto: () => this.openPhotoViewer(d.id) }); });
+    return results;
+  },
+  renderGlobalSearch() {
+    const q = (this.state.globalSearchQuery || "").trim().toLowerCase();
+    const results = q ? this._computeGlobalSearchResults(q) : [];
+    return `
+      ${this.backLink()}
+      <div class="section">
+        <input type="text" id="globalSearchInput" value="${this.escape(this.state.globalSearchQuery || "")}" placeholder="🔍 লেনদেন, হিসাব, বিভাগ, নোট, গ্রাহক, পণ্য, ডকুমেন্ট খুঁজুন..."
+          style="width:100%;box-sizing:border-box;padding:12px 14px;border:1px solid var(--line);border-radius:11px;background:var(--bg-elev);"/>
+      </div>
+      <div class="section" style="padding-top:0;">
+        ${!q ? this.emptyState("🔎", "টাইপ করা শুরু করুন", "পুরো ওয়ার্কস্পেস জুড়ে একসাথে খোঁজা যাবে")
+          : results.length ? `<div class="ledger">${results.map((r, i) => `
+            <div class="ledger-row" data-search-result="${i}">
+              <div class="icon">${r.icon}</div>
+              <div class="meta"><div class="title">${this.escape(r.title)}</div><div class="subtitle">${r.type} · ${this.escape(r.sub || "")}</div></div>
+            </div>`).join("")}</div>`
+            : this.emptyState("🔎", "কিছু পাওয়া যায়নি", "ভিন্ন কিছু দিয়ে চেষ্টা করুন")}
+      </div>`;
+  },
+  bind_globalsearch() {
+    const input = document.getElementById("globalSearchInput");
+    if (input) {
+      input.addEventListener("input", (e) => {
+        this.state.globalSearchQuery = e.target.value;
+        this.render();
+        const el = document.getElementById("globalSearchInput");
+        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      });
+    }
+    const q = (this.state.globalSearchQuery || "").trim().toLowerCase();
+    if (!q) return;
+    const results = this._computeGlobalSearchResults(q);
+    document.querySelectorAll("[data-search-result]").forEach((el) => {
+      const idx = +el.dataset.searchResult;
+      el.addEventListener("click", () => results[idx]?.goto());
+    });
+  },
+
   toggleHideBalance() {
     this.state.settings.hide_balance = !this.state.settings.hide_balance;
     this.saveSettings();
@@ -2397,6 +3152,7 @@ const App = {
           <input required type="number" step="0.01" min="0.01" name="amount" inputmode="decimal"
             value="${editing ? Engine.toTaka(editing.amount) : ""}" placeholder="0.00"/></div>
         <div class="field"><label>বিভাগ</label>
+          ${!editing ? this._recentCategoryChipsHTML(type) : ""}
           <select name="category_id" id="catSelect">
             ${cats.map((c) => `<option value="${c.id}" ${editing?.category_id === c.id ? "selected" : ""}>${c.icon} ${c.name}</option>`).join("")}
           </select></div>
@@ -2431,12 +3187,24 @@ const App = {
 
     const sheet = document.querySelector(".sheet");
     let curType = type;
+    const bindRecentChips = () => {
+      sheet.querySelectorAll("[data-recent-cat]").forEach((chip) =>
+        chip.addEventListener("click", () => { document.getElementById("catSelect").value = chip.dataset.recentCat; })
+      );
+    };
+    bindRecentChips();
     sheet.querySelectorAll("[data-type]").forEach((btn) =>
       btn.addEventListener("click", () => {
         curType = btn.dataset.type;
         sheet.querySelectorAll("[data-type]").forEach((b) => b.classList.toggle("active", b === btn));
         const newCats = this.state.categories.filter((c) => c.type === curType);
         document.getElementById("catSelect").innerHTML = newCats.map((c) => `<option value="${c.id}">${c.icon} ${c.name}</option>`).join("");
+        if (!editing) {
+          const chipsHost = document.getElementById("catSelect").previousElementSibling;
+          if (chipsHost && chipsHost.classList.contains("chip-row")) chipsHost.outerHTML = this._recentCategoryChipsHTML(curType);
+          else document.getElementById("catSelect").insertAdjacentHTML("beforebegin", this._recentCategoryChipsHTML(curType));
+          bindRecentChips();
+        }
         const approvalLabel = document.getElementById("needsApprovalChk")?.closest("label");
         if (approvalLabel) approvalLabel.style.display = curType === "expense" ? "flex" : "none";
       })
@@ -2818,28 +3586,73 @@ const App = {
     return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
   },
 
-  openPinSetup() {
-    if (this.state.settings.pin_hash) {
-      // turn off
+  LOCK_METHOD_LABELS: { none: "বন্ধ", pin: "পিন (৪ সংখ্যা)", password: "পাসওয়ার্ড", pattern: "প্যাটার্ন" },
+
+  openLockMethodSheet() {
+    const current = this.state.settings.lock_method || "none";
+    if (current !== "none") {
       this.openSheet(`
         <div class="sheet-handle"></div>
-        <h2>পিন লক বন্ধ করুন</h2>
-        <p style="font-size:13px;color:var(--text-dim);margin-bottom:14px;">বর্তমান পিন লক বন্ধ করতে চান?</p>
-        <button class="btn danger block" id="confirmPinOff">পিন লক বন্ধ করুন</button>`);
-      document.getElementById("confirmPinOff").addEventListener("click", async () => {
+        <h2>লক পদ্ধতি</h2>
+        <p style="font-size:13px;color:var(--text-dim);margin-bottom:14px;">বর্তমান পদ্ধতি: <strong>${this.LOCK_METHOD_LABELS[current]}</strong></p>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <button class="btn outline block" id="changeLockBtn">পদ্ধতি পরিবর্তন করুন</button>
+          <button class="btn danger block" id="turnOffLockBtn">লক সম্পূর্ণ বন্ধ করুন</button>
+        </div>`);
+      document.getElementById("changeLockBtn").addEventListener("click", () => this.openLockMethodChooser());
+      document.getElementById("turnOffLockBtn").addEventListener("click", async () => {
+        this.state.settings.lock_method = "none";
         this.state.settings.pin_hash = null;
+        this.state.settings.password_hash = null;
+        this.state.settings.pattern_hash = null;
+        // Biometric can't function without an underlying fallback method — disable it too.
+        this.state.settings.biometric_enabled = false;
+        this.state.settings.biometric_credential_id = null;
         await this.saveSettings();
         this.closeSheet();
         this.render();
-        this.toast("পিন লক বন্ধ হয়েছে");
+        this.toast("লক সম্পূর্ণ বন্ধ হয়েছে");
       });
       return;
     }
+    this.openLockMethodChooser();
+  },
+
+  openLockMethodChooser() {
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2>লক পদ্ধতি নির্বাচন করুন</h2>
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <button class="btn gold block" data-choose-method="pin">🔢 পিন (৪ সংখ্যা)</button>
+        <button class="btn gold block" data-choose-method="password">🔤 পাসওয়ার্ড</button>
+        <button class="btn gold block" data-choose-method="pattern">🔗 প্যাটার্ন</button>
+      </div>`);
+    document.querySelectorAll("[data-choose-method]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const method = btn.dataset.chooseMethod;
+        if (method === "pin") this.openPinSetupFlow();
+        else if (method === "password") this.openPasswordSetupFlow();
+        else if (method === "pattern") this.openPatternSetupFlow();
+      })
+    );
+  },
+
+  // ===========================================================
+  async sha256(text) {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  },
+
+  // ---- PIN setup: enter → confirm (never store the raw PIN, only its hash) ----
+  openPinSetupFlow() {
+    let stage = "enter";
+    let firstPin = "";
     let entered = "";
     const draw = () => `
       <div class="sheet-handle"></div>
-      <h2 style="text-align:center;">৪ সংখ্যার পিন সেট করুন</h2>
+      <h2 style="text-align:center;">${stage === "enter" ? "৪ সংখ্যার পিন সেট করুন" : "পিন আবার লিখুন"}</h2>
       <div class="pin-dots">${[0,1,2,3].map((i) => `<span class="${i < entered.length ? "filled" : ""}"></span>`).join("")}</div>
+      <div id="pinSetupError" style="color:var(--terracotta);font-size:12.5px;text-align:center;height:16px;margin-bottom:6px;"></div>
       <div class="pin-pad">
         ${[1,2,3,4,5,6,7,8,9].map((n) => `<button data-pin="${n}">${n}</button>`).join("")}
         <div></div><button data-pin="0">0</button><button data-pin="back">⌫</button>
@@ -2852,7 +3665,23 @@ const App = {
           if (v === "back") entered = entered.slice(0, -1);
           else if (entered.length < 4) entered += v;
           if (entered.length === 4) {
-            this.state.settings.pin_hash = await this.sha256(entered);
+            if (stage === "enter") {
+              firstPin = entered; entered = ""; stage = "confirm";
+              document.getElementById("sheetHost").querySelector(".sheet").outerHTML = `<div class="sheet">${draw()}</div>`;
+              bind();
+              return;
+            }
+            if (entered !== firstPin) {
+              entered = ""; firstPin = ""; stage = "enter";
+              document.getElementById("sheetHost").querySelector(".sheet").outerHTML = `<div class="sheet">${draw()}</div>`;
+              bind();
+              document.getElementById("pinSetupError").textContent = "পিন মিলেনি, আবার চেষ্টা করুন";
+              return;
+            }
+            this.state.settings.pin_hash = await this.sha256(firstPin);
+            this.state.settings.lock_method = "pin";
+            this.state.settings.failed_attempts = 0;
+            this.state.settings.lockout_until = 0;
             await this.saveSettings();
             this.closeSheet();
             this.render();
@@ -2867,7 +3696,154 @@ const App = {
     bind();
   },
 
+  // ---- Password setup: single form with confirmation field, hashed like PIN ----
+  openPasswordSetupFlow() {
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2>পাসওয়ার্ড সেট করুন</h2>
+      <form id="pwSetupForm">
+        <div class="field"><label>নতুন পাসওয়ার্ড (কমপক্ষে ৪ অক্ষর)</label><input required type="password" name="password" minlength="4"/></div>
+        <div class="field"><label>পাসওয়ার্ড আবার লিখুন</label><input required type="password" name="confirm" minlength="4"/></div>
+        <div id="pwSetupError" style="color:var(--terracotta);font-size:12.5px;margin-bottom:10px;"></div>
+        <button class="btn gold block" type="submit">পাসওয়ার্ড লক চালু করুন</button>
+      </form>`);
+    document.getElementById("pwSetupForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const pw = fd.get("password"), confirm = fd.get("confirm");
+      if (pw !== confirm) { document.getElementById("pwSetupError").textContent = "পাসওয়ার্ড মিলেনি"; return; }
+      this.state.settings.password_hash = await this.sha256(pw);
+      this.state.settings.lock_method = "password";
+      this.state.settings.failed_attempts = 0;
+      this.state.settings.lockout_until = 0;
+      await this.saveSettings();
+      this.closeSheet();
+      this.render();
+      this.toast("পাসওয়ার্ড লক চালু হয়েছে");
+    });
+  },
+
+  // ---- Pattern drawing engine — shared by setup and unlock. Pointer-based (works for
+  // both mouse and touch), draws connecting lines, requires >=4 dots, hashes the sequence
+  // (never stores the raw pattern). ----
+  setupPatternDrawing(wrapId, lineId, onComplete) {
+    const wrap = document.getElementById(wrapId);
+    const line = document.getElementById(lineId);
+    const dots = [...wrap.querySelectorAll(".pattern-dot")];
+    let path = [];
+    let drawing = false;
+
+    const dotCenter = (dot) => {
+      const r = dot.getBoundingClientRect();
+      const wr = wrap.getBoundingClientRect();
+      return { x: r.left - wr.left + r.width / 2, y: r.top - wr.top + r.height / 2 };
+    };
+    const reset = () => {
+      path = [];
+      dots.forEach((d) => { d.style.background = "var(--bg-elev)"; d.style.borderColor = "var(--line)"; });
+      line.setAttribute("points", "");
+    };
+    const addDot = (dot) => {
+      const idx = +dot.dataset.idx;
+      if (path.includes(idx)) return;
+      path.push(idx);
+      dot.style.background = "var(--gold)";
+      dot.style.borderColor = "var(--gold)";
+      line.setAttribute("points", path.map((i) => { const c = dotCenter(dots[i]); return `${c.x},${c.y}`; }).join(" "));
+    };
+    const hitTest = (clientX, clientY) => {
+      for (const dot of dots) {
+        const r = dot.getBoundingClientRect();
+        const dist = Math.hypot(clientX - (r.left + r.width / 2), clientY - (r.top + r.height / 2));
+        if (dist < 40) return dot;
+      }
+      return null;
+    };
+    const onDown = (e) => {
+      reset(); drawing = true;
+      const hit = hitTest(e.clientX, e.clientY);
+      if (hit) addDot(hit);
+    };
+    const onMove = (e) => {
+      if (!drawing) return;
+      const hit = hitTest(e.clientX, e.clientY);
+      if (hit) addDot(hit);
+    };
+    const onUp = () => {
+      if (!drawing) return;
+      drawing = false;
+      onComplete(path.length >= 4 ? [...path] : null);
+    };
+    wrap.addEventListener("pointerdown", onDown);
+    wrap.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return { reset, cleanup: () => { wrap.removeEventListener("pointerdown", onDown); wrap.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp); } };
+  },
+
+  patternGridHTML() {
+    return `
+      <div class="pattern-wrap" id="patternWrap" style="position:relative;width:240px;height:240px;margin:14px auto;touch-action:none;">
+        <svg id="patternSvg" width="240" height="240" style="position:absolute;top:0;left:0;pointer-events:none;">
+          <polyline id="patternLine" points="" stroke="var(--gold)" stroke-width="4" fill="none"/>
+        </svg>
+        ${[0,1,2,3,4,5,6,7,8].map((i) => {
+          const row = Math.floor(i / 3), col = i % 3;
+          const cx = 40 + col * 80, cy = 40 + row * 80;
+          return `<div class="pattern-dot" data-idx="${i}" style="position:absolute;left:${cx - 16}px;top:${cy - 16}px;width:32px;height:32px;border-radius:50%;border:2px solid var(--line);background:var(--bg-elev);transition:background .1s,border-color .1s;"></div>`;
+        }).join("")}
+      </div>`;
+  },
+
+  // ---- Pattern setup: draw → confirm ----
+  openPatternSetupFlow() {
+    let stage = "draw";
+    let firstPattern = null;
+    this.openSheet(`
+      <div class="sheet-handle"></div>
+      <h2 style="text-align:center;" id="patternTitle">একটি প্যাটার্ন আঁকুন (কমপক্ষে ৪টি বিন্দু)</h2>
+      <div id="patternError" style="color:var(--terracotta);font-size:12.5px;text-align:center;height:16px;margin-bottom:6px;"></div>
+      ${this.patternGridHTML()}`);
+    const handler = this.setupPatternDrawing("patternWrap", "patternLine", async (path) => {
+      if (!path) {
+        document.getElementById("patternError").textContent = "কমপক্ষে ৪টি বিন্দু সংযুক্ত করুন";
+        setTimeout(() => handler.reset(), 400);
+        return;
+      }
+      if (stage === "draw") {
+        firstPattern = path; stage = "confirm";
+        document.getElementById("patternTitle").textContent = "প্যাটার্নটি আবার আঁকুন";
+        document.getElementById("patternError").textContent = "";
+        setTimeout(() => handler.reset(), 400);
+        return;
+      }
+      if (path.join("-") !== firstPattern.join("-")) {
+        document.getElementById("patternError").textContent = "প্যাটার্ন মিলেনি, আবার চেষ্টা করুন";
+        document.getElementById("patternTitle").textContent = "একটি প্যাটার্ন আঁকুন (কমপক্ষে ৪টি বিন্দু)";
+        stage = "draw"; firstPattern = null;
+        setTimeout(() => handler.reset(), 400);
+        return;
+      }
+      this.state.settings.pattern_hash = await this.sha256(path.join("-"));
+      this.state.settings.lock_method = "pattern";
+      this.state.settings.failed_attempts = 0;
+      this.state.settings.lockout_until = 0;
+      await this.saveSettings();
+      handler.cleanup();
+      this.closeSheet();
+      this.render();
+      this.toast("প্যাটার্ন লক চালু হয়েছে");
+    });
+  },
+
+  // ---- Lock screen dispatcher ----
   renderLock() {
+    const method = this.state.settings.lock_method || "pin";
+    if (method === "password") this.renderPasswordLock();
+    else if (method === "pattern") this.renderPatternLock();
+    else this.renderPinLock();
+  },
+
+  renderPinLock() {
     document.getElementById("app").innerHTML = "";
     const lock = document.createElement("div");
     lock.className = "lock-screen";
@@ -2882,6 +3858,7 @@ const App = {
     const draw = () => {
       const remaining = remainingLockoutMs();
       const locked = remaining > 0;
+      const showBio = this.state.settings.biometric_enabled && !locked;
       return `
       <div style="font-size:38px;margin-bottom:6px;">🔒</div>
       <h2 style="margin-bottom:18px;">হিসাবঘর</h2>
@@ -2892,22 +3869,42 @@ const App = {
       <div class="pin-pad" style="${locked ? "opacity:.4;pointer-events:none;" : ""}">
         ${[1,2,3,4,5,6,7,8,9].map((n) => `<button data-pin="${n}">${n}</button>`).join("")}
         <div></div><button data-pin="0">0</button><button data-pin="back">⌫</button>
-      </div>`;
+      </div>
+      ${showBio ? `<button class="btn gold" id="bioUnlockBtn" style="margin-top:20px;">🔓 ফিঙ্গারপ্রিন্ট/ফেস দিয়ে আনলক করুন</button>` : ""}`;
     };
     lock.innerHTML = draw();
     document.body.appendChild(lock);
 
+    const unlockSuccess = async () => {
+      this.state.settings.failed_attempts = 0;
+      this.state.settings.lockout_until = 0;
+      await this.saveSettings();
+      if (countdownTimer) clearInterval(countdownTimer);
+      lock.remove();
+      this.state.locked = false;
+      await this.enterActiveWorkspace();
+      this.render();
+    };
+
     if (remainingLockoutMs() > 0) {
       countdownTimer = setInterval(() => {
-        if (remainingLockoutMs() <= 0) {
-          clearInterval(countdownTimer);
-        }
+        if (remainingLockoutMs() <= 0) clearInterval(countdownTimer);
         lock.innerHTML = draw();
         bind();
       }, 1000);
     }
 
     const bind = () => {
+      const bioBtn = document.getElementById("bioUnlockBtn");
+      if (bioBtn) bioBtn.addEventListener("click", async () => {
+        const ok = await this.authenticateBiometric();
+        if (ok) {
+          await unlockSuccess();
+        } else {
+          const errEl = document.getElementById("lockError");
+          if (errEl) errEl.textContent = "বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে — পিন দিয়ে চেষ্টা করুন";
+        }
+      });
       lock.querySelectorAll("[data-pin]").forEach((btn) =>
         btn.addEventListener("click", async () => {
           if (remainingLockoutMs() > 0) return;
@@ -2917,14 +3914,7 @@ const App = {
           if (entered.length === 4) {
             const hash = await this.sha256(entered);
             if (hash === this.state.settings.pin_hash) {
-              this.state.settings.failed_attempts = 0;
-              this.state.settings.lockout_until = 0;
-              await this.saveSettings();
-              if (countdownTimer) clearInterval(countdownTimer);
-              lock.remove();
-              this.state.locked = false;
-              await this.enterActiveWorkspace();
-              this.render();
+              await unlockSuccess();
               return;
             } else {
               entered = "";
@@ -2954,6 +3944,178 @@ const App = {
         })
       );
     };
+    bind();
+  },
+
+  renderPasswordLock() {
+    document.getElementById("app").innerHTML = "";
+    const lock = document.createElement("div");
+    lock.className = "lock-screen";
+    lock.id = "lockScreen";
+    let countdownTimer = null;
+    const MAX_ATTEMPTS = 5;
+    const LOCKOUT_MS = 30000;
+    const remainingLockoutMs = () => Math.max(0, (this.state.settings.lockout_until || 0) - Date.now());
+
+    const draw = () => {
+      const remaining = remainingLockoutMs();
+      const locked = remaining > 0;
+      const showBio = this.state.settings.biometric_enabled && !locked;
+      return `
+      <div style="font-size:38px;margin-bottom:6px;">🔒</div>
+      <h2 style="margin-bottom:18px;">হিসাবঘর</h2>
+      <form id="pwUnlockForm" style="width:260px;">
+        <input type="password" name="password" placeholder="পাসওয়ার্ড দিন" style="width:100%;box-sizing:border-box;padding:12px;border:1px solid var(--line);border-radius:11px;background:var(--bg-elev);text-align:center;font-size:16px;margin-bottom:10px;" ${locked ? "disabled" : ""}/>
+        <div id="lockError" style="color:var(--terracotta);font-size:12.5px;text-align:center;height:16px;margin-bottom:10px;">
+          ${locked ? `অনেকবার ভুল পাসওয়ার্ড — ${Math.ceil(remaining / 1000)} সেকেন্ড পর আবার চেষ্টা করুন` : ""}
+        </div>
+        <button class="btn gold block" type="submit" ${locked ? "disabled" : ""}>আনলক করুন</button>
+      </form>
+      ${showBio ? `<button class="btn outline block" id="bioUnlockBtn" style="margin-top:14px;width:260px;">🔓 ফিঙ্গারপ্রিন্ট/ফেস দিয়ে আনলক করুন</button>` : ""}`;
+    };
+    lock.innerHTML = draw();
+    document.body.appendChild(lock);
+
+    const unlockSuccess = async () => {
+      this.state.settings.failed_attempts = 0;
+      this.state.settings.lockout_until = 0;
+      await this.saveSettings();
+      if (countdownTimer) clearInterval(countdownTimer);
+      lock.remove();
+      this.state.locked = false;
+      await this.enterActiveWorkspace();
+      this.render();
+    };
+
+    if (remainingLockoutMs() > 0) {
+      countdownTimer = setInterval(() => {
+        if (remainingLockoutMs() <= 0) clearInterval(countdownTimer);
+        lock.innerHTML = draw();
+        bind();
+      }, 1000);
+    }
+
+    const bind = () => {
+      const bioBtn = document.getElementById("bioUnlockBtn");
+      if (bioBtn) bioBtn.addEventListener("click", async () => {
+        const ok = await this.authenticateBiometric();
+        if (ok) await unlockSuccess();
+        else { const e = document.getElementById("lockError"); if (e) e.textContent = "বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে — পাসওয়ার্ড দিয়ে চেষ্টা করুন"; }
+      });
+      const form = document.getElementById("pwUnlockForm");
+      if (form) form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (remainingLockoutMs() > 0) return;
+        const pw = new FormData(e.target).get("password");
+        const hash = await this.sha256(pw);
+        if (hash === this.state.settings.password_hash) {
+          await unlockSuccess();
+        } else {
+          this.state.settings.failed_attempts = (this.state.settings.failed_attempts || 0) + 1;
+          if (this.state.settings.failed_attempts >= MAX_ATTEMPTS) {
+            this.state.settings.lockout_until = Date.now() + LOCKOUT_MS;
+            this.state.settings.failed_attempts = 0;
+            await this.saveSettings();
+            lock.innerHTML = draw();
+            bind();
+            countdownTimer = setInterval(() => {
+              if (remainingLockoutMs() <= 0) clearInterval(countdownTimer);
+              lock.innerHTML = draw();
+              bind();
+            }, 1000);
+            return;
+          }
+          await this.saveSettings();
+          lock.innerHTML = draw();
+          bind();
+          document.getElementById("lockError").textContent = `ভুল পাসওয়ার্ড, আবার চেষ্টা করুন (${MAX_ATTEMPTS - this.state.settings.failed_attempts}টি সুযোগ বাকি)`;
+        }
+      });
+    };
+    bind();
+  },
+
+  renderPatternLock() {
+    document.getElementById("app").innerHTML = "";
+    const lock = document.createElement("div");
+    lock.className = "lock-screen";
+    lock.id = "lockScreen";
+    let countdownTimer = null;
+    let patternHandler = null;
+    const MAX_ATTEMPTS = 5;
+    const LOCKOUT_MS = 30000;
+    const remainingLockoutMs = () => Math.max(0, (this.state.settings.lockout_until || 0) - Date.now());
+
+    const draw = () => {
+      const remaining = remainingLockoutMs();
+      const locked = remaining > 0;
+      const showBio = this.state.settings.biometric_enabled && !locked;
+      return `
+      <div style="font-size:38px;margin-bottom:6px;">🔒</div>
+      <h2 style="margin-bottom:8px;">হিসাবঘর</h2>
+      <div id="lockError" style="color:var(--terracotta);font-size:12.5px;text-align:center;height:16px;margin-bottom:6px;">
+        ${locked ? `অনেকবার ভুল প্যাটার্ন — ${Math.ceil(remaining / 1000)} সেকেন্ড পর আবার চেষ্টা করুন` : "আপনার প্যাটার্ন আঁকুন"}
+      </div>
+      <div style="${locked ? "opacity:.4;pointer-events:none;" : ""}">${this.patternGridHTML()}</div>
+      ${showBio ? `<button class="btn outline block" id="bioUnlockBtn" style="margin-top:6px;width:240px;">🔓 ফিঙ্গারপ্রিন্ট/ফেস দিয়ে আনলক করুন</button>` : ""}`;
+    };
+    lock.innerHTML = draw();
+    document.body.appendChild(lock);
+
+    const unlockSuccess = async () => {
+      this.state.settings.failed_attempts = 0;
+      this.state.settings.lockout_until = 0;
+      await this.saveSettings();
+      if (countdownTimer) clearInterval(countdownTimer);
+      if (patternHandler) patternHandler.cleanup();
+      lock.remove();
+      this.state.locked = false;
+      await this.enterActiveWorkspace();
+      this.render();
+    };
+
+    const bind = () => {
+      const bioBtn = document.getElementById("bioUnlockBtn");
+      if (bioBtn) bioBtn.addEventListener("click", async () => {
+        const ok = await this.authenticateBiometric();
+        if (ok) await unlockSuccess();
+        else { const e = document.getElementById("lockError"); if (e) e.textContent = "বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে — প্যাটার্ন দিয়ে চেষ্টা করুন"; }
+      });
+      if (remainingLockoutMs() > 0) return;
+      patternHandler = this.setupPatternDrawing("patternWrap", "patternLine", async (path) => {
+        if (!path) { patternHandler.reset(); return; }
+        const hash = await this.sha256(path.join("-"));
+        if (hash === this.state.settings.pattern_hash) {
+          await unlockSuccess();
+        } else {
+          patternHandler.reset();
+          this.state.settings.failed_attempts = (this.state.settings.failed_attempts || 0) + 1;
+          if (this.state.settings.failed_attempts >= MAX_ATTEMPTS) {
+            this.state.settings.lockout_until = Date.now() + LOCKOUT_MS;
+            this.state.settings.failed_attempts = 0;
+            await this.saveSettings();
+            lock.innerHTML = draw();
+            bind();
+            countdownTimer = setInterval(() => {
+              if (remainingLockoutMs() <= 0) clearInterval(countdownTimer);
+              lock.innerHTML = draw();
+              bind();
+            }, 1000);
+            return;
+          }
+          await this.saveSettings();
+          document.getElementById("lockError").textContent = `ভুল প্যাটার্ন, আবার চেষ্টা করুন (${MAX_ATTEMPTS - this.state.settings.failed_attempts}টি সুযোগ বাকি)`;
+        }
+      });
+    };
+    if (remainingLockoutMs() > 0) {
+      countdownTimer = setInterval(() => {
+        const done = remainingLockoutMs() <= 0;
+        if (done) clearInterval(countdownTimer);
+        lock.innerHTML = draw();
+        bind();
+      }, 1000);
+    }
     bind();
   },
 

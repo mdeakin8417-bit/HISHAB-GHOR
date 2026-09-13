@@ -226,6 +226,29 @@ const Engine = {
   iso(d) {
     return d.toISOString().slice(0, 10);
   },
+
+  // ---- Recurring transactions (#38): deterministic occurrence dates from a template's
+  // start_date up to (and including) uptoISO. Capped at 1000 iterations as a safety guard
+  // against bad data. Duplicate protection itself lives in App (checks recurring_id+date
+  // against existing transactions before generating), not here — this only computes dates. ----
+  recurringOccurrences(template, uptoISO) {
+    const results = [];
+    if (!template.start_date) return results;
+    const upto = new Date(uptoISO + "T00:00:00");
+    let cursor = new Date(template.start_date + "T00:00:00");
+    const end = template.end_date ? new Date(template.end_date + "T00:00:00") : null;
+    let guard = 0;
+    while (cursor <= upto && (!end || cursor <= end) && guard < 1000) {
+      guard++;
+      results.push(Engine.iso(cursor));
+      if (template.frequency === "daily") cursor.setDate(cursor.getDate() + 1);
+      else if (template.frequency === "weekly") cursor.setDate(cursor.getDate() + 7);
+      else if (template.frequency === "monthly") cursor.setMonth(cursor.getMonth() + 1);
+      else if (template.frequency === "yearly") cursor.setFullYear(cursor.getFullYear() + 1);
+      else cursor.setDate(cursor.getDate() + Math.max(1, template.interval_days || 30)); // custom
+    }
+    return results;
+  },
 };
 
 window.Engine = Engine;
