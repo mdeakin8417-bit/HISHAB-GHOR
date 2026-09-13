@@ -44,3 +44,4 @@ self.addEventListener("fetch", (e) => {
     })
   );
 });
+// force redeploy
